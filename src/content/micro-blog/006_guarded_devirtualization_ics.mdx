@@ -21,7 +21,8 @@ op_ADD:
 The reason is that there is _virtually_ no prior (or pun intended), on what
 the next op-handler may be. A set of globally common ops will likely follow
 an `ADD`, but hard to say which one. And to inform the BTB is even less
-likely. In a paper measuring VM performance found indirect branches had worse than 50% accuracy [1].
+likely. Indirect branches used for interpreter dispatch can have worse than
+50% accuracy [1].
 
 Indirect jumps occur in many places within a VM. In SpiderMonkey's <a href={links.baseline_interp}>Baseline
 tiers</a>, an Inline Cache of specialized stubs precedes every polymorphic
