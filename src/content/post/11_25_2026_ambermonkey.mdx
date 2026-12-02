@@ -2,12 +2,14 @@
 title: "AOT SpiderMonkey Part II: AmberMonkey"
 publish: true
 publishDate: 2026-11-25
-description: "Providing SpiderMonkeys Baseline tier AOT"
+description: "Providing SpiderMonkeys Baseline tier ahead-of-time"
 tags: ["cpp", "jit", "spidermonkey"]
 ---
 
 import BlogImage from "../../components/BlogImage.astro";
 import ExpandableCodeBlock from "../../lib/ExpandableCodeBlock.astro";
+
+> Reclaiming the performance of a Baseline JIT tier... only without a JIT?
 
 Lets start by acknowledging that there are many reasons _not_ to compile a
 dynamically typed language like JavaScript. The lack of static types and the
@@ -27,12 +29,12 @@ function is dispatched to specualtively, and retains guards to bail-out to
 the generic function when the type profile, or other invariants are
 violated.
 
-For instance, the AOT JavaScript paper by Serrano [1] uses a prior that in
+For instance, the [AOT JavaScript paper by Serrano](https://www-sop.inria.fr/members/Manuel.Serrano/publi/serrano-icfp21.pdf) uses a prior that in
 practice, most functions are monomorphic. Using some hybrid type inference
 and range analysis, they are able to produce a "most likely" specialization
-for each function. Static Basic Block versionoing [2] performs some
+for each function. [Static Basic Block Versioning](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECOOP.2024.28) performs some
 interesting specialization at the Basic-Block level, removing redundant type
-checks. The nacent NightMonkey [3] project by Chris Fallin takes a highly
+checks. The nacent [NightMonkey](https://github.com/cfallin/nightmonkey) project by Chris Fallin takes a highly
 flexible approach wherein the type hints seeding the compiler may be dervied
 from static analysis, source level type hints (think typescript/mypy), or
 other sources.
@@ -63,16 +65,17 @@ of guest-program compilation. In descending order:
   seeks to find a linear path through the control flow graph which is hot,
   and has a stable type-profile. This path can cut across function
   boundaries, and some CFG mutation is required to handle deoptimziations
-  from a trace. TraceMonkey [4] and LuaJIT are examples of tracing JITs.
+  from a trace. [TraceMonkey](https://doi.org/10.1145/1542476.1542528) and [LuaJIT](https://luajit.org/luajit.html) are examples of tracing JITs.
 
 - _Functions_: A template, or method JIT, compiles an entire function at a
   time. Global analyses like LICM, GVN, etc, benefit from a larger program
-  surface. The highest optimization tiers in a JIT, like [Ion](CITE) in
-  SpiderMonkey and [TurboFan]() in V8 will commonly consider the entire
-  function, while Baseline tiers also commonly
+  surface. The highest optimization tiers in a JIT, like [Ion](https://wiki.mozilla.org/IonMonkey/Overview) in
+  SpiderMonkey and [TurboFan](https://v8.dev/docs/turbofan) in V8 will commonly consider the entire
+  function, as do Baseline compilers.
 
 - _Basic Block_: The seminal JITs architecture which compiles at the basic
-  block level is Basic-Block-Versioning (BBV). [CITE Boisvert]. It is most
+  block level is [Basic-Block-Versioning (BBV)](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECOOP.2015.101),
+  introduced by Maxime Chevalier-Boisvert and Marc Feeley. It is most
   useful as a Baseline JIT. The AOT version of this architecture is
   static-BBV.
 
@@ -96,8 +99,8 @@ Inline Caching that we place our hope for AOT performance.
  
 ## Inline Caching Designs
 
-The roots of Inline Caching go back to Chambers and Ungar in their seminal
-1980 paper on implementing Self. Like JavaScript, Self is a dynamic language
+An early implementation of Inline Caching appears in Chambers, Ungar, and
+Lee’s [1989 paper on implementing Self](https://bibliography.selflanguage.org/implementation.html). Like JavaScript, Self is a dynamic language
 which uses prototypes. Method dispatch invokes recursive routines for an
 object to find it's prototype. If it lies higher in the prototype chain then
 every dynamic invocation of something like `p.foo` will make a costly
@@ -116,11 +119,11 @@ described above exemplifies this; the mechanism of specialization involves
 patching an address from a generic lookup routine to the resolved method.
 This only requires _mutating data_, and does not need run-time
 code-generation like regular JIT compilation does. Data driven techniques
-are semantically similar to _qucikening_ [CITE: Braunler], and other forms
-of interpreter-only specialization like PEP 659 for a _Specializing Adaptive
-Interpreter_. Back in terms of modern JavaScript engines, V8's inline
+are semantically similar to [_quickening_](https://publications.sba-research.org/publications/dls10.pdf), and other forms
+of interpreter-only specialization like [PEP 659 for a _Specializing Adaptive
+Interpreter_](https://peps.python.org/pep-0659/). Back in terms of modern JavaScript engines, V8's inline
 caching design uses data-driven IC vectors which are fed into IC
-interpreters, making ICs trivially available in their [JITless mode]().
+interpreters, making ICs trivially available in their [JITless mode](https://v8.dev/blog/jitless).
 
 The second class design we call _run-time-generated_ ICs. These JIT oriented
 architectures utilize run-time code-generation to aggresively specialize a
@@ -140,7 +143,7 @@ compelling properties of the code-representation.
 ## SpiderMonkey and CacheIR
 
 Run-time generated ICs are fast. Despite being a purely myopic optimization,
-ICs in SpiderMonkey account for an X% speedup over interpretation [CITE].
+ICs in SpiderMonkey account for a [63–95% speedup over interpretation](https://doi.org/10.1145/3617651.3622979).
 Not peanuts! One hope for AOT is that a subset of common stubs dominates the
 dynamic execution distribution strongly enough to justify inclusion into the
 binary. How realistic is this hope?
@@ -156,8 +159,9 @@ burn this data directly into the stub body.
 What the authors of SpiderMonkey prudently realized is that there is a good
 reason to separate code from data, and rather than burn in site-local
 constants, store them in site-local data buffersr access them indirectly
-through stable indicies in the stub body. This enables _stub sharing_. The
-inital impetus was likely reducing JIT memory. It has the coincidental
+through stable indicies in the stub body. This enables [_stub sharing_](https://doi.org/10.1145/3617651.3622979),
+described in Section 3.2 of the CacheIR paper. Sharing reduces native-code
+memory usage and avoids redundant compilation. It has the coincidental
 effect of making AOT ICs possible.
 
 <BlogImage
@@ -171,7 +175,7 @@ effect of making AOT ICs possible.
 
 The seapration of code and data which was initially purposed for soley for
 stub-sharing is precisely what makes an AOT corpus of stubs tractible. There
-exists a remarkably strong [pareto distribution]() for stubs globally, and
+exists a remarkably strong [Pareto distribution](https://graphsearch.epfl.ch/en/concept/24562) for stubs globally, and
 for also within stubs of a particular IC kind. So much of engineering just
 comes down to finding and splitting 80/20 rules. In this case, since the
 distinct set of IC stubs are relatively small (17Kb), we don't even need to
@@ -207,22 +211,24 @@ reduce to 1,591 distinct stub bodies.
 />
 
 The inter-workload distribution of IC stubs was strongly intuited by several
-people. The [PBL interpreter]() relies on a perpetually growing corpus of
+people. The [PBL interpreter](https://cfallin.org/blog/2023/10/11/spidermonkey-pbl/) relies on a perpetually growing corpus of
 AOT IC stubs, expressed in CacheIR. This policy seeks to slowly accumulate
 every IC stub encountered in the wild, with the S-curve now petering out at
-around [2.1K]() stubs. The difference with PBL however, is that it maintains
+around 2.1K stubs. The difference with PBL however, is that it maintains
 a static executable footprint by _interpreting CacheIR_ (a data-driven IC
 approach), whereas AmberMonkey augments code-generation to achieve realm,
 zone, and process independence, then precompiles and bootstraps the stubs
 into the engine. Notably the _P_ in _PBL_ stands for portable. The design
 intention is not directly for performance, but rather as an intermediary
-to [Weval](), a Futamura-Projecting JavaScript compiler for WASM. Despite
-these differences we evaluate against PBL in the [results section]().
+to [Weval](https://cfallin.org/pubs/pldi2025_weval.pdf), a Futamura-Projecting JavaScript compiler for WASM. Despite
+these differences we evaluate against PBL in the [results section](#results).
+
+{/* TODO: Add the source for the approximately 2.1K PBL stub count. */}
 
 ## Bootstrapping AOT JIT Code 
 
 Now that we've identified a candidate corpus of AOT IC stubs, how should we
-go about _using them_? Similar to the problem in [part 1](), the issue is
+go about _using them_? Similar to the problem in [part 1](/posts/001_jitless_part1/), the issue is
 _Jit Coupling_, where pointers into the hosts run-time structures make JIT
 code dependent on that particular, ephemeral context. If we want to
 bootstrap our corpus into the engine and use stubs in all subsequent
@@ -244,7 +250,7 @@ which is filled with per-run-time _data_ at intitialization. Each pointer loads
 itself from a fixed offset given by it's identity, meaning our
 code-representation remains stable across engine invocations. Another notch
 for the adage that [_all problems in computer science can be solved with a
-layer of indirection_]().
+layer of indirection_](https://www.microsoft.com/en-us/research/wp-content/uploads/2014/08/6-butlerlampson.pdf).
 
 ```asm
 # Default SpiderMonkey
@@ -266,14 +272,14 @@ overhead. If the RIT is in L1, then the overhead is miniscule. One
 reasonable question to ask, however, is whether this indirection is
 necessary? The design makes sense, but why pay overhead if we don't have to?
 
-The natural alternative which requires no execution overhead is _copying and
-patching_. This would involve recording the offsets of each coupled pointer
+The natural alternative which requires no execution overhead is [_copying and
+patching_](https://doi.org/10.1145/3485513). This would involve recording the offsets of each coupled pointer
 in the artifact metadata, then rapidly copying over the stale JIT code and
 patching in the live pointers during installation. The reason we use
 indirection over copy-and-patch is that our AOT code remains immutable, and
 reducing JIT memory across run-times is one tangential goal of AmberMonkey.
 A similar form of indirection lowered resident memory in V8's
-[embedded-builtins](). Outside of the browser setting where script
+[embedded-builtins](https://v8.dev/blog/embedded-builtins). Outside of the browser setting where script
 duplication is less prolific, _Copy and Patch_ is more compelling.
 
 ### Serialization and Deserialzation
@@ -398,8 +404,8 @@ compilation key. This dictates whether AOT code will be served given a
 compilation request. Baseline functions and IC stubs may generate code
 differently depending on the context of the engine, hence we don't want to
 serve a non-equivalent version. For instance, the browser turns on [Spectre
-Mitigations](), emplacing nops behind loads to limit buffer of specualtive
-execution, while the shell does not. Our AOT system ought to be aware of
+mitigations](https://bugzilla.mozilla.org/show_bug.cgi?id=1430051), such as
+index masking to constrain speculative memory accesses, while the shell does not. Our AOT system ought to be aware of
 this, so this setting is enforced in the global part of this key.
 
 <BlogImage
@@ -555,11 +561,6 @@ are known to be memory intensive. Even when new JIT compilations occur, old
 versions may linger in memory if live frames on the stack indent to return
 into it, or if it remains valuable as a bailout target.
 
-> Some of my current work is trying to improve Baseline execution. Workloads
-  like Speedometer3 spew _alot of code_ and put lots of pressure on the
-  instruction cache. Generating _too much good code_ remains a very real
-  problem for JITs.
-
 <BlogImage
   src="/images/ambermonkey_part2/executable-memory.svg"
   size="medium"
@@ -568,11 +569,27 @@ into it, or if it remains valuable as a bailout target.
   darkMode="invert"
 />
 
+We see that the shared-memory (PSS) is a nudge higher in AmberMonkey than it
+is in the Baseline JIT. This is because we moved heap-allocated, private JIT
+code into the immutable and sharable `.text.aot` section of the ELF. By the
+same token, we also see run-time code plumbet to near zero... wait, that's
+odd, why not precisely zero? Well, we chose our words carefully when we said
+AmberMonkey eliminates _guest controlled JIT compilation_. This is the
+portion which is relevant to position as a security mitigation, and there
+still exists some deterministically generated trampolines which account for
+that 0.5Mb figure. They could be provided AOT by similar means, but it
+wasn't high priority for this project.
+
 What I like about this result is that AmberMonkey rests on a pareto-frontier
 of the performance-memory trade off, right between the interpreter and
 Baseline. This isn't something we mention in the paper since it appears in
 the plot only because the tiers are incidentally ordered on the x-axis by
-performance. 
+performance.
+
+> Some of my current work is trying to improve Baseline execution. Workloads
+  like Speedometer3 spew _alot of code_ and put lots of pressure on the
+  instruction cache. Generating _too much good code_ remains a very real
+  problem for JITs.
 
 ## Conclusion
 
@@ -590,24 +607,11 @@ the current form. In either case it was a great first experience working
 on a production JavaScript engine!
 
 
-## References
+## Footnotes
 
-[1] TODO: Serrano AOT paper
-
-[2] TODO: Mecon SBBV paper
-
-[3] TODO: NightMonkey citation
-
-[4] TODO: TraceMonkey citation
-
-[5] TODO: LuaJIT citation
-
-
-[^1] An inital hypothesis is that there might exist common
-infrastructure-type code that is between sites across the web. For example,
-a react router library. It turns out that this kind of code is not
-load-bearing in terms of performance. Moreover, shared infrastructure gets
-mangled through different bundlers and versions, making it extremely
-difficult to reconcile which scripts are equivalent. 
-
-
+[^1]: An inital hypothesis is that there might exist common
+    infrastructure-type code that is between sites across the web. For example,
+    a react router library. It turns out that this kind of code is not
+    load-bearing in terms of performance. Moreover, shared infrastructure gets
+    mangled through different bundlers and versions, making it extremely
+    difficult to reconcile which scripts are equivalent.
