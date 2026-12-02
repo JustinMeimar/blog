@@ -7,6 +7,7 @@ tags: ["cpp", "jit", "spidermonkey"]
 ---
 
 import BlogImage from "../../components/BlogImage.astro";
+import ExpandableCodeBlock from "../../lib/ExpandableCodeBlock.astro";
 
 Lets start by acknowledging that there are many reasons _not_ to compile a
 dynamically typed language like JavaScript. The lack of static types and the
@@ -218,37 +219,15 @@ intention is not directly for performance, but rather as an intermediary
 to [Weval](), a Futamura-Projecting JavaScript compiler for WASM. Despite
 these differences we evaluate against PBL in the [results section]().
 
-## Engineering Acutally AOT Code 
+## Bootstrapping AOT JIT Code 
 
 Now that we've identified a candidate corpus of AOT IC stubs, how should we
 go about _using them_? Similar to the problem in [part 1](), the issue is
-_Jit Coupling_, where pointers to the host runtime, or the current GC realm,
-make JIT code dependent on running within that particular, ephemeral
-environment. If we want to bootstrap our corpus into the engine and use
-stubs in subequent runs, the first thing we need to do is identify and
-exfiltrate all the coupling.
-
-- The approach requires enumerating the set of pointers that are emitted
-  into JIT code and giving each a run-time independent code representation.
-  Practically this looks like a load from a side-table that we call the
-  `RuntimeInidrectionTable`, which is filled by the JIT run-time with _data_
-  at intitialization. Each pointer loads itself from a fixed offset, meaning
-  our code-representation remains stable across engine invocations. Another
-  notch for the adage that [_all problems in computer science can be solved
-  with a layer of indirection_]().
-
-- This requires indirection, which ostensibly makes JIT code slower. In
-  practice, especially if we pin the base of the side-table in a register,
-  attaining each pointer has a single load of overhead. If the RIT is in L1,
-  then the overhead is miniscule.
-
-- When choosing indirection however, a natural alternative which requires no
-  overhead is _copying and patching_. This would involve recording the
-  offsets of each coupled pointer in the artifact metadata, then rapidly
-  copying over the stale JIT code and patching in the live pointers during
-  installation. The reason we use indirection over copy-and-patch is that
-  our AOT code remains immutable, and reducing JIT memory across run-times
-  is one tangential goal of AmberMonkey.
+_Jit Coupling_, where pointers into the hosts run-time structures make JIT
+code dependent on that particular, ephemeral context. If we want to
+bootstrap our corpus into the engine and use stubs in all subsequent
+processes, the first thing we need to do is identify and exfiltrate each
+and every coupled pointer.
 
 <BlogImage
   src="/images/ambermonkey_part2/runtime-indirection-table.svg"
@@ -257,14 +236,171 @@ exfiltrate all the coupling.
   darkMode="invert"
 />
 
-- Once the code-generator is augmented to produce a process-independent
-  representation, the next challenge is getting it on and back off disk in a
-  reliable, efficient and safe way. C++ is not know as a language from which
-  beautiful custom serialzers and deserializers emminate. For that reason we
-  describe our artifacts, the shape of their meta-data, and the invariants
-  for their reuse, declaratively, using YAML, then generate C++ encoders and
-  decoders based on the schema.
 
+The current implementation declaratively enumerates the set of pointers that
+can be emitted into JIT code. To make the code run-time independent, we load
+each pointer from a side-table that we call the `RuntimeInidrectionTable`,
+which is filled with per-run-time _data_ at intitialization. Each pointer loads
+itself from a fixed offset given by it's identity, meaning our
+code-representation remains stable across engine invocations. Another notch
+for the adage that [_all problems in computer science can be solved with a
+layer of indirection_]().
+
+```asm
+# Default SpiderMonkey
+movabsq $flag, %rax 
+
+# AmberMonkey: Load the RIT table base from the current BaselineFrame.
+# This step can be elided if the RIT base is pinned in a register. On
+# x86, we don't have the budget currently.
+movq -24(%rbp), %r11    # RIT base into %r11
+movq 48(%r11), %rax     # Load live pointer from RIT slot no. 6
+```
+
+### Why not Copy-and-Patch?
+
+AmberMonkey's AOT code-representation requires indirection, which ostensibly
+makes JIT code slower. In practice, especially if we pin the base of the
+side-table in a register, attaining each pointer has a single load of
+overhead. If the RIT is in L1, then the overhead is miniscule. One
+reasonable question to ask, however, is whether this indirection is
+necessary? The design makes sense, but why pay overhead if we don't have to?
+
+The natural alternative which requires no execution overhead is _copying and
+patching_. This would involve recording the offsets of each coupled pointer
+in the artifact metadata, then rapidly copying over the stale JIT code and
+patching in the live pointers during installation. The reason we use
+indirection over copy-and-patch is that our AOT code remains immutable, and
+reducing JIT memory across run-times is one tangential goal of AmberMonkey.
+A similar form of indirection lowered resident memory in V8's
+[embedded-builtins](). Outside of the browser setting where script
+duplication is less prolific, _Copy and Patch_ is more compelling.
+
+### Serialization and Deserialzation
+
+Now that the code-generator has been augmented to produce
+process-independent JIT code, the next challenge is getting it on and off
+disk in a reliable, efficient and safe way. C++ is not know as a language
+from which beautiful custom serialzers and deserializers emminate. For that
+reason we describe our artifacts, the shape of their meta-data, and the
+invariants for their reuse, declaratively, using YAML, then generate C++
+encoders and decoders based on the schema.
+
+If a JIT artifact consistent soley of a buffer filled with machine code,
+serde would be relatively simple. We could pack each artifact into an image,
+using a binary manifest to delimit the boundaries between the non uniform
+code sizes. Unfortunately, when the macro-assembler is invoked to produce a
+JIT artifact, it often pauses at particular points and records its current
+offset. This is done to remember where, say, the offset of a debug, bailout
+or profiling handler lies is within an otherwise opaque blob of code. These
+offsets are then stored in the C++ class holding the JIT code buffer, and
+code which interacts with it will rely on these offsets to jump into the
+particular routines.
+
+For this reason each AOT artifact is accompanied with a set of scalar or
+vector metadata fields. Our Cpp-producing-python code will synthesize
+encoders and decoders which pack and unpack these fields into a Metadata
+class for each artifact. That metadata class is then provided to the
+installation, along with the raw native buffer itself, so that the C++ class
+owning the JitCode buffer can still use offsets.
+
+<ExpandableCodeBlock collapsedLines={12}>
+
+```yaml
+artifacts:
+  Interpreter:
+    filename_prefix: interp
+    doc: Baseline interpreter variant.
+    metadata:
+      cpp_type: "js::jit::BaselineInterpreterMetadata"
+      fields:
+        - u32: interpretOpOffset
+        - u32: interpretOpNoDebugTrapOffset
+        - u32: bailoutPrologueOffset
+        - u32: bailoutResumePrologueOffset
+        - u32: profilerEnterToggleOffset
+        - u32: profilerExitToggleOffset
+        - u32: debugTrapHandlerOffset
+        - u32: callVMOffsets.debugPrologueOffset
+        - u32: callVMOffsets.debugEpilogueOffset
+        - u32: callVMOffsets.debugAfterYieldOffset
+      arrays:
+        - uint32_t: debugInstrumentationOffsets
+        - uint32_t: debugTrapOffsets
+        - uint32_t: codeCoverageOffsets
+        - js::jit::BaselineInterpreterMetadata::ICReturnOffset: icReturnOffsets
+
+  Function:
+    filename_prefix: blfun
+    doc: |
+      Per-JSScript baseline JIT code plus the metadata needed to
+      reconstruct a BaselineScript on load. The key holds the script
+      state and the Ion warm-up deltas the code embeds.
+    key:
+      cpp_type: "js::jit::BaselineFunctionKey"
+      fields:
+        - bool: ionCompileable
+        - u32: immutableFlags
+        - u32: functionFlags
+        - u32: nargs
+        - u32: nfixed
+        - u32: nslots
+        - u32: numICEntries
+        - u32: scopeKind
+        - bool: hasNonSyntacticScope
+        - bool: isFunction
+        - bool: needsArgsObj
+        - bool: argsObjAliasesFormals
+      arrays:
+        - int32_t: warmUpThresholdDeltas
+        - uint8_t: gcThingKinds
+        - uint8_t: immutableScriptData
+    metadata:
+      cpp_type: "js::jit::BaselineScriptMetadata"
+      fields:
+        - u32: warmUpCheckPrologueOffset
+        - u32: profilerEnterToggleOffset
+        - u32: profilerExitToggleOffset
+        - u8: flags
+        - u8: disableIon
+        - u8: uninlineable
+      arrays:
+        - js::jit::RetAddrEntry: retAddrEntries
+        - js::jit::BaselineScript::OSREntry: osrEntries
+        - js::jit::BaselineScript::DebugTrapEntry: debugTrapEntries
+        - js::jit::ResumeOffsetEntry: resumeOffsetEntries
+
+  InlineCacheStub:
+    filename_prefix: ic
+    doc: |
+      One AOT-compiled CacheIR stub. On load the CacheIR bytes plus
+      the trailing field-type table are used to reconstruct a
+      CacheIRStubInfo; the resulting CacheIRStubKey names the image
+      text range in the per-zone stub map.
+    key:
+      cpp_type: "js::jit::AOTICStubMetadata"
+      fields:
+        - u8: cacheKind
+        - u8: stubDataOffset
+      arrays:
+        - uint8_t: cacheIRCode
+        - uint8_t: fieldTypes
+    metadata:
+      cpp_type: "js::jit::AOTICStubMetadata"
+      fields:
+        - bool: makesGCCalls
+        - u8: localTracingSlots
+```
+</ExpandableCodeBlock>
+
+Another field in our YAML description of artifacts exists for the
+compilation key. This dictates whether AOT code will be served given a
+compilation request. Baseline functions and IC stubs may generate code
+differently depending on the context of the engine, hence we don't want to
+serve a non-equivalent version. For instance, the browser turns on [Spectre
+Mitigations](), emplacing nops behind loads to limit buffer of specualtive
+execution, while the shell does not. Our AOT system ought to be aware of
+this, so this setting is enforced in the global part of this key.
 
 <BlogImage
   src="/images/ambermonkey_part2/aot-image.svg"
@@ -273,13 +409,114 @@ exfiltrate all the coupling.
   darkMode="invert"
 />
 
+Altogether the run-time independent JIT code, the metadata and compilation
+keys are packed into an AOT image using a binary manifest pattern.
+Conceptaullya manifest pattern _uses a layer of indirection_ to solve the
+problem of non-unform data storage. If each AOT code buffer is a different
+size, and we pack them tightly into a file, how to know the binary? At a
+high level each artifact recieves a `(start, size)` descriptor, which itself
+is a uniform size. The manifest decoder can then sweep across the sequence
+of decriptors and know where each boundary is, and use each descriptor to
+find the rest of the code and data. The remainder of YAML file is given
+below. The python generators will produce type-safe C++ encoders and
+decoders for each artifact kind, following this binary manifest layout.
+
+<ExpandableCodeBlock collapsedLines={12}>
+
+```yaml
+format:
+  image_magic: 0x49544F41
+  artifact_file_magic: 0x42544F41
+  build_identity_size: 32
+  alignment: 16
+  text_alignment: 4096
+  code_alignment: 16
+
+records:
+  AOTContext:
+    - u32: cpuFeatures
+    - u32: trialInliningWarmUpThreshold
+    - u32: baselineJitWarmUpThreshold
+    - u32: baselineQueueCapacity
+    - bool: spectreIndexMasking
+    - bool: spectreObjectMitigations
+    - bool: spectreStringMitigations
+    - bool: lessDebugCode
+    - bool: enableICFramePointers
+    - bool: fullDebugChecks
+    - bool: baselineJit
+    - bool: baselineBatching
+    - bool: disableInlining
+  AOTImageHeader:
+    - u32: magic
+    - u32: version
+    - u32: artifactCount
+    - u32: textOffset
+    - u32: textSize
+    - bytes32: buildIdentity
+    - AOTContext: context
+  AOTManifestEntry:
+    - u32: kind
+    - u32: probeHash
+    - bytes20: identityHash
+    - u32: textOffset
+    - u32: textSize
+    - u32: dataOffset
+    - u32: keySize
+    - u32: metadataSize
+  AOTBaselineArtifactFileHeader:
+    - u32: magic
+    - u32: version
+    - u32: kind
+    - u32: probeHash
+    - bytes20: identityHash
+    - u32: keySize
+    - u32: metadataSize
+    - u32: codeSize
+    - bytes32: buildIdentity
+    - AOTContext: context
+
+array_types:
+  uint8_t: {size: 1, alignment: 1}
+  int32_t: {size: 4, alignment: 4}
+  uint32_t: {size: 4, alignment: 4}
+  js::jit::BaselineInterpreterMetadata::ICReturnOffset: {size: 8, alignment: 4}
+  js::jit::RetAddrEntry: {size: 8, alignment: 4}
+  js::jit::BaselineScript::OSREntry: {size: 8, alignment: 4}
+  js::jit::BaselineScript::DebugTrapEntry: {size: 8, alignment: 4}
+  js::jit::ResumeOffsetEntry: {size: 8, alignment: 4}
+```
+
+</ExpandableCodeBlock>
 
 ## Results
 
-AM-Empty provides the interpreter alone. AM-IC adds IC bodies, and AM adds
-self-hosted function bodies. AM-Oracle uses a workload-specific corpus.
-Performance is relative to interpreter-only execution; error bars show 95%
-confidence intervals across ten independent runs.
+AmberMonkey's primary result is to reclaim the performance of the run-time
+baseline-interpreter + IC tier, without relying on guest-driven JIT
+compilation. The parity is within noise; there are some competing forces:
+AmberMonkey collapses IC compilation time into image lookups, but it also
+adds indirection.
+
+The main AmberMonkey configuration includes 1757 IC stubs harvested from the
+tp6 experiment, 236 self-hosted Baseline functions and the AOT baseline
+interpreters. The _AmberMonkey-IC_ variant removes the self-hosted functions
+to isolate the contribution of the ICs; The _AmberMonkey-Empty_
+configuration runs the sole AOT baseline interpreter, with no stubs of
+functions. This is invariably worse than the generic C++ interpreter, since
+the Baseline interpreter dispatches to IC chains at each polymorphic op, and
+in this case never finds any there. Hence it pays a heavy dispatch overhead
+for no gain.
+
+The _AmberMonkey-Oracle_ configuration is an interesting one. It bootstraps
+the precise set of Baseline and IC stubs encountered in a
+recording/profiling run of the workload. The simple recording mechanism of
+"point at a workload" essentially enables AmberMonkey to be used as an AOT
+compiler for JavaScript. I.e, applying to those "fixed-workload" examples we
+referenced in the first section, of which use beneath a browser does not
+regularly apply. Notably this AOT compiler mixes the generic Baseline
+compilation (using no type specialization, making the criterion for reuse
+trivial), with operand local IC specializations. And there's no fancy
+analysis or anything required to achieve this! 
 
 <BlogImage
   src="/images/ambermonkey_part2/speedometer-performance.svg"
@@ -297,6 +534,12 @@ confidence intervals across ten independent runs.
   darkMode="invert"
 />
 
+How does AmberMonkey stack up against other JITless modes? The main
+competitor here is V8. They have put a lot of effort into their JITless
+mode. Data driven ICs help a lot. As does their _Torque_ DSL for emitting
+fast JavaScript builtins. AmberMonkey reclaims more performance (relative to
+it's own default) on Speedometer3, while V8 reclaims more on Octane.
+
 <BlogImage
   src="/images/ambermonkey_part2/jitless-comparison.svg"
   size="medium"
@@ -305,6 +548,18 @@ confidence intervals across ten independent runs.
   darkMode="invert"
 />
 
+Earlier we mentioned that lowering peak resident memory was one side-goal
+for AmberMonkey. Compared to a JIT, which continuously compiles specialized
+versions of a function at each tier, AmberMonkey uses much less memory. JITs
+are known to be memory intensive. Even when new JIT compilations occur, old
+versions may linger in memory if live frames on the stack indent to return
+into it, or if it remains valuable as a bailout target.
+
+> Some of my current work is trying to improve Baseline execution. Workloads
+  like Speedometer3 spew _alot of code_ and put lots of pressure on the
+  instruction cache. Generating _too much good code_ remains a very real
+  problem for JITs.
+
 <BlogImage
   src="/images/ambermonkey_part2/executable-memory.svg"
   size="medium"
@@ -312,6 +567,28 @@ confidence intervals across ten independent runs.
   caption="Peak executable-code PSS during Speedometer 3.1, split into shared and private code."
   darkMode="invert"
 />
+
+What I like about this result is that AmberMonkey rests on a pareto-frontier
+of the performance-memory trade off, right between the interpreter and
+Baseline. This isn't something we mention in the paper since it appears in
+the plot only because the tiers are incidentally ordered on the x-axis by
+performance. 
+
+## Conclusion
+
+AmberMonkey was likely my main project as a graduate student (assuming I
+don't find anything miraculous in the next 6 months). It started in
+September 2025, then in earnest around January 2026. We submitted the
+results to CGO in September 2026. The paper was recently accepted and I'm
+excited to be presenting it in Salt Lake City in March!
+
+I received a tremendous amount of support while doing this project. I want
+to thank Matt for all the great suggestions and patience will I pittled
+around trying to understand the problem. The project isn't set for
+upstreamming yet. I'm not sure when it will be, or whether it will retain
+the current form. In either case it was a great first experience working
+on a production JavaScript engine!
+
 
 ## References
 
