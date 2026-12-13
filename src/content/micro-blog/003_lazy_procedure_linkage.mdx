@@ -14,34 +14,64 @@ difference was, and why both are needed.
 > and a GOT entry; this will happen for position independent code which
 > both calls a function and also takes its address.
 >
-> — [Linkers part 5](https://www.airs.com/blog/archives/42), Ian Lance Taylor
+> From [Linkers part 5](https://www.airs.com/blog/archives/42), Ian Lance Taylor
 
-The GOT is data. This is essential since, when the dynamic linker
-encounters a symbol with dynamic linkage for which a corresponding
-entry in the GOT does not exist, it must create one. Creation involves
-writing bytes, so it makes sense the GOT is in data.
+The GOT is data. When the static linker encounters a symbol with dynamic
+linkage, it allocates a GOT entry. The dynamic linker's responsibility is to
+patch it, either eagerly at load time, or lazily at run time.
 
-I always wondered why the GOT was not entirely sufficient? While the
-GOT is used for any ELF symbols with dynamic linkage, it turns out
-that function calls are special. The code for a PLT entry is set out
-in a clever way. A GOT entry exists for every procedure symbol with
-dynamic linkage. Initially, the address of each GOT entry is set to
-the second instruction of the PLT stub.
+I always wondered why the GOT was not entirely sufficient. Why is the PLT
+necessary? It turns out that strictly speaking, it is not. The PLT can be
+disabled with `-fno-plt`, which forces all calls to shared library routines
+to use an indirect call through the GOT. However, this necessitates that the
+dynamic linker run eagerly for all dynamically linked symbols at load time.
+
+```asm
+  # With the PLT, call the PLT stub, which jumps through the GOT entry
+  call   printf@plt
+
+  # With -fno-plt, call indirectly through the GOT entry, which must be
+  # patched eagerly at load time
+  call   QWORD PTR [rip+printf@GOTPCREL]
+```
+
+The main reason the PLT exists is for the lazy case, which may improve
+startup time in programs with thousands of imported symbols. This is
+especially the case if usage of dynamic symbols is sparse. Leaving the GOT
+entries unresolved, then lazily patching them as symbols are referenced, is
+what the PLT achieves.
+
+The static linker does two things. First, it sets each GOT entry for a
+dynamically linked function to its respective PLT entry, _plus one
+instruction_. Second, each call to a dynamic symbol goes through its PLT
+entry. At run time, the first invocation of a function will jump into the
+PLT stub. The first instruction jumps through the GOT entry. The GOT then
+points into the subsequent instruction of the PLT entry. While it seems like
+redundant indirection, this is the core of the lazy binding mechanism.
+
+The code for a PLT entry is quite clever. From the PLT entry's second
+instruction onward, the dynamic linker's symbol resolver is invoked, and the
+final address is written into the GOT, replacing the address of the PLT
+entry's second instruction. All subsequent calls into the PLT entry will
+jump through the GOT entry, never to use the lazy binding code beneath it
+again.
 
 ```asm
 0x0000000000401030 <printf@plt>:
-  # 1. Jump to the address currently stored in the GOT
-  401030: jmp    QWORD PTR [rip+0x2fd2]  # (Points to the GOT entry for printf)
-  # 2. Push the "relocation index" for printf onto the stack
+  # 1. Jump through the GOT slot, which initially points at instruction 2,
+  # then afterward at printf
+  401030: jmp    QWORD PTR [rip+printf@GOTPCREL]
+  # 2. Push the relocation index for printf onto the stack
   401036: push   0x0
-  # 3. Jump to the common "PLT0" stub (the dynamic linker resolver)
+  # 3. Jump to the common PLT0 stub, which enters the dynamic
+  # linker's resolver
   40103b: jmp    0x401020 <.plt>
 ```
 
-This is the lazy binding mechanism. Upon first invocation, the GOT
-entry bounces control flow back into the second instruction of the PLT
-entry, which jumps into the dynamic linker resolver. The resolver
-writes the GOT entry for the function, such that all subsequent calls
-go through the GOT. Lazy binding!
+The GOT is data because it is written at run time. The PLT is code because
+it has to execute, invoking the dynamic linker's resolver and patching the
+GOT. Effectively it is a self-patching trampoline that runs a slow linker
+routine on the first invocation, then caches the resolved address for
+subsequent routines in the GOT.
 
-This should make sense now why the PLT is code and GOT is data.
+It should now make sense why the PLT is code and GOT is data.
